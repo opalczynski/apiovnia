@@ -13,7 +13,9 @@ mod result;
 
 pub use error::ExecutionError;
 pub use executor::{Executor, ExecutorConfig};
-pub use result::{ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest};
+pub use result::{
+    DownloadResult, ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -66,6 +66,7 @@ pub fn run() {
             commands::overrides::upsert_override,
             commands::overrides::delete_override,
             commands::execution::execute_request,
+            commands::execution::download_request,
             commands::execution::get_last_response,
             commands::execution::build_request_snippet,
             commands::execution::list_history,

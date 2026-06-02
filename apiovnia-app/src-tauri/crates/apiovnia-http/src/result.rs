@@ -41,6 +41,23 @@ pub struct ExecutionResult {
     pub sent: SentRequest,
 }
 
+/// Result of streaming a response body straight to a file on disk
+/// (`Executor::execute_to_file`). Same metadata as [`ExecutionResult`] but with
+/// no in-memory `body` — the bytes went to disk — plus how many we wrote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadResult {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<HeaderEntry>,
+    pub content_type: Option<String>,
+    pub final_url: String,
+    /// Total bytes written to the destination file.
+    pub bytes_written: u64,
+    pub duration_ms: u64,
+    pub sent: SentRequest,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SentRequest {

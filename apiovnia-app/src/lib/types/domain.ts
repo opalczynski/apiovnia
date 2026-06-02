@@ -308,3 +308,16 @@ export type ExecutionResult = {
   /** Snapshot of what actually went on the wire — debug aid for auth/redirect issues. */
   sent: SentRequest;
 };
+
+/** Mirrors `apiovnia-http::DownloadResult` — response streamed to disk, no body. */
+export type DownloadResult = {
+  status: number;
+  statusText: string;
+  headers: HeaderEntry[];
+  contentType: string | null;
+  finalUrl: string;
+  /** Total bytes written to the chosen file. */
+  bytesWritten: number;
+  durationMs: number;
+  sent: SentRequest;
+};
