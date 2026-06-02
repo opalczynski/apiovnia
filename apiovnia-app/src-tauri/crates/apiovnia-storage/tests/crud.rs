@@ -4,7 +4,9 @@
 //! rename, list, delete, and cascade-on-delete.
 
 use apiovnia_core::model::{HttpMethod, Request};
-use apiovnia_storage::{CollectionRepo, Db, ProjectRepo, RequestRepo, StorageError};
+use apiovnia_storage::{
+    CollectionRepo, Db, EncryptionMeta, EnvironmentRepo, ProjectRepo, RequestRepo, StorageError,
+};
 
 async fn fresh_db() -> Db {
     Db::open_in_memory().await.expect("open in-memory db")
@@ -110,4 +112,53 @@ async fn updating_unknown_request_yields_not_found() {
     );
     let err = RequestRepo::update_full(pool, &bogus_id, &dummy).await.unwrap_err();
     assert!(matches!(err, StorageError::NotFound));
+}
+
+#[tokio::test]
+async fn encryption_meta_round_trips_kdf_params() {
+    let db = fresh_db().await;
+    let pool = db.pool();
+    let p = ProjectRepo::create(pool, "P").await.unwrap();
+    let env = EnvironmentRepo::create(pool, &p.id, "dev").await.unwrap();
+
+    // Plaintext env → no crypto metadata.
+    assert!(EnvironmentRepo::encryption_meta(pool, &env.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Seal with non-default params to prove they're stored, not assumed.
+    let meta = EncryptionMeta {
+        salt: vec![1u8; 16],
+        password_check: vec![2u8; 40],
+        kdf_mem_kib: 47_104,
+        kdf_iters: 3,
+        kdf_parallelism: 2,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    EnvironmentRepo::set_encryption_in_tx(&mut tx, &env.id, &meta)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let read = EnvironmentRepo::encryption_meta(pool, &env.id)
+        .await
+        .unwrap()
+        .expect("sealed env has meta");
+    assert_eq!(read.salt, meta.salt);
+    assert_eq!(read.password_check, meta.password_check);
+    assert_eq!(read.kdf_mem_kib, 47_104);
+    assert_eq!(read.kdf_iters, 3);
+    assert_eq!(read.kdf_parallelism, 2);
+
+    // Disabling encryption clears salt / check / params back to NULL.
+    let mut tx = pool.begin().await.unwrap();
+    EnvironmentRepo::clear_encryption_in_tx(&mut tx, &env.id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(EnvironmentRepo::encryption_meta(pool, &env.id)
+        .await
+        .unwrap()
+        .is_none());
 }

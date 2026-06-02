@@ -39,10 +39,28 @@ pub const TAG_LEN: usize = 16;
 /// keeping the password itself around.
 pub const PASSWORD_CHECK_MARKER: &[u8] = b"apiovnia/v1/password-check";
 
-// Argon2id cost parameters — OWASP 2024 baseline for interactive logins.
-const MEMORY_KIB: u32 = 19_456;
-const ITERATIONS: u32 = 2;
-const PARALLELISM: u32 = 1;
+/// Argon2id cost parameters. **Persisted per environment** (see
+/// `EnvironmentRepo`) so the baseline can be raised over time without bricking
+/// already-sealed envs: each env is always opened with the parameters it was
+/// sealed under, never with whatever the current binary hardcodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    pub mem_kib: u32,
+    pub iters: u32,
+    pub parallelism: u32,
+}
+
+impl KdfParams {
+    /// What we seal a NEW env with today — OWASP 2024 baseline for interactive
+    /// logins. Bumping these is now safe: existing envs keep their own stored
+    /// params, new envs use the new values, and a future lazy re-seal can
+    /// migrate old envs up on unlock.
+    pub const CURRENT: Self = Self {
+        mem_kib: 19_456,
+        iters: 2,
+        parallelism: 1,
+    };
+}
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -106,12 +124,14 @@ pub fn random_salt() -> [u8; SALT_LEN] {
     s
 }
 
-/// Argon2id key derivation. Always returns a fresh `EnvKey`.
-pub fn derive_key(password: &str, salt: &[u8]) -> Result<EnvKey, CryptoError> {
+/// Argon2id key derivation. Always returns a fresh `EnvKey`. `params` must be
+/// the parameters the env was sealed under (stored per-env) — for a brand-new
+/// env pass [`KdfParams::CURRENT`].
+pub fn derive_key(password: &str, salt: &[u8], params: KdfParams) -> Result<EnvKey, CryptoError> {
     if salt.len() != SALT_LEN {
         return Err(CryptoError::InvalidSalt);
     }
-    let params = Params::new(MEMORY_KIB, ITERATIONS, PARALLELISM, Some(32))
+    let params = Params::new(params.mem_kib, params.iters, params.parallelism, Some(32))
         .map_err(|e| CryptoError::Argon2(e.to_string()))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = [0u8; 32];
@@ -182,23 +202,38 @@ mod tests {
     fn fixed_key() -> EnvKey {
         // Derived from a fixed password/salt so tests are deterministic but
         // still exercise the real KDF.
-        derive_key("hunter2", &[0u8; SALT_LEN]).unwrap()
+        derive_key("hunter2", &[0u8; SALT_LEN], KdfParams::CURRENT).unwrap()
     }
 
     #[test]
     fn derive_key_is_deterministic_for_same_inputs() {
         let salt = [7u8; SALT_LEN];
-        let k1 = derive_key("pw", &salt).unwrap();
-        let k2 = derive_key("pw", &salt).unwrap();
+        let k1 = derive_key("pw", &salt, KdfParams::CURRENT).unwrap();
+        let k2 = derive_key("pw", &salt, KdfParams::CURRENT).unwrap();
         assert_eq!(k1.as_bytes(), k2.as_bytes());
     }
 
     #[test]
     fn derive_key_rejects_wrong_salt_length() {
         assert!(matches!(
-            derive_key("pw", &[0u8; 8]),
+            derive_key("pw", &[0u8; 8], KdfParams::CURRENT),
             Err(CryptoError::InvalidSalt)
         ));
+    }
+
+    #[test]
+    fn different_params_yield_different_keys() {
+        // A bumped cost parameter must derive a different key from the same
+        // password+salt — this is exactly why params have to be stored per env.
+        let salt = [3u8; SALT_LEN];
+        let base = derive_key("pw", &salt, KdfParams::CURRENT).unwrap();
+        let bumped = derive_key(
+            "pw",
+            &salt,
+            KdfParams { mem_kib: 32_768, ..KdfParams::CURRENT },
+        )
+        .unwrap();
+        assert_ne!(base.as_bytes(), bumped.as_bytes());
     }
 
     #[test]
@@ -232,7 +267,7 @@ mod tests {
     #[test]
     fn wrong_key_fails_with_aead_error() {
         let key = fixed_key();
-        let other = derive_key("different", &[0u8; SALT_LEN]).unwrap();
+        let other = derive_key("different", &[0u8; SALT_LEN], KdfParams::CURRENT).unwrap();
         let blob = seal(b"secret", &key).unwrap();
         assert!(matches!(open(&blob, &other), Err(CryptoError::Aead)));
     }
@@ -274,7 +309,7 @@ mod tests {
     #[test]
     fn password_check_rejects_wrong_key() {
         let key = fixed_key();
-        let other = derive_key("nope", &[0u8; SALT_LEN]).unwrap();
+        let other = derive_key("nope", &[0u8; SALT_LEN], KdfParams::CURRENT).unwrap();
         let check = make_password_check(&key).unwrap();
         assert!(!verify_password_check(&check, &other));
     }

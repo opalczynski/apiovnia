@@ -21,7 +21,8 @@
 use apiovnia_core::ids::EnvironmentId;
 use apiovnia_crypto::{
     derive_key, make_password_check, open_str, random_salt, score_password as score_password_impl,
-    seal_str, validate_policy, verify_password_check, CryptoError, EnvKey, PasswordStrength,
+    seal_str, validate_policy, verify_password_check, CryptoError, EnvKey, KdfParams,
+    PasswordStrength,
 };
 use apiovnia_storage::{
     EncryptionMeta, EnvVariableRepo, EnvironmentRepo, OverrideRepo, RawOverrideCols, Result,
@@ -196,7 +197,10 @@ pub async fn enable_env_encryption(
     }
 
     let salt = random_salt();
-    let key = derive_key(&password, &salt).map_err(crypto_err)?;
+    // New envs seal under the current baseline; we persist it so a future
+    // baseline bump never re-derives a different key for this env.
+    let kdf = KdfParams::CURRENT;
+    let key = derive_key(&password, &salt, kdf).map_err(crypto_err)?;
     let password_check = make_password_check(&key).map_err(crypto_err)?;
 
     // Snapshot everything we need to migrate before opening the tx so we
@@ -242,6 +246,9 @@ pub async fn enable_env_encryption(
         &EncryptionMeta {
             salt: salt.to_vec(),
             password_check,
+            kdf_mem_kib: kdf.mem_kib,
+            kdf_iters: kdf.iters,
+            kdf_parallelism: kdf.parallelism,
         },
     )
     .await?;
@@ -275,7 +282,14 @@ pub async fn disable_env_encryption(
         .await?
         .ok_or_else(|| StorageError::InvalidData("encrypted env is missing metadata".into()))?;
 
-    let key = derive_key(&password, &meta.salt).map_err(crypto_err)?;
+    // Re-derive with the params this env was sealed under (not the current
+    // baseline) — otherwise a raised default would compute the wrong key.
+    let kdf = KdfParams {
+        mem_kib: meta.kdf_mem_kib,
+        iters: meta.kdf_iters,
+        parallelism: meta.kdf_parallelism,
+    };
+    let key = derive_key(&password, &meta.salt, kdf).map_err(crypto_err)?;
     if !verify_password_check(&meta.password_check, &key) {
         return Err(StorageError::Crypto("wrong password".into()));
     }
@@ -340,7 +354,14 @@ pub async fn unlock_env(
         .await?
         .ok_or_else(|| StorageError::InvalidData("encrypted env is missing metadata".into()))?;
 
-    let key = derive_key(&password, &meta.salt).map_err(crypto_err)?;
+    // Re-derive with the params this env was sealed under (not the current
+    // baseline) — otherwise a raised default would compute the wrong key.
+    let kdf = KdfParams {
+        mem_kib: meta.kdf_mem_kib,
+        iters: meta.kdf_iters,
+        parallelism: meta.kdf_parallelism,
+    };
+    let key = derive_key(&password, &meta.salt, kdf).map_err(crypto_err)?;
     if !verify_password_check(&meta.password_check, &key) {
         return Err(StorageError::Crypto("wrong password".into()));
     }
