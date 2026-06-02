@@ -12,6 +12,9 @@
 .env.*
 !.env.example
 
+# Per-machine Claude Code settings (permission allowlist, local prefs).
+.claude/
+
 # -----------------------------------------------------------------------------
 # Node / pnpm / Vite / Astro
 # -----------------------------------------------------------------------------
