@@ -154,6 +154,17 @@ pub struct RedactionTally {
     pub body_fields: usize,
     pub auth: bool,
     pub multipart_files: usize,
+    /// Of the counts above, how many were caught by the high-entropy *value*
+    /// pass rather than a key-name match. Informational only (already included
+    /// in the category counts) — lets the log say "3 of which by entropy".
+    pub high_entropy: usize,
+    /// A non-empty `BodyType::Raw` body was present. Raw bytes can't be
+    /// introspected/redacted safely, so the value is left as-is and the export
+    /// surfaces a warning instead.
+    pub raw_body_present: bool,
+    /// The raw body additionally *looks* like it carries a high-entropy secret
+    /// (a token-shaped run was found) — escalates the warning wording.
+    pub raw_body_suspected_secret: bool,
 }
 
 impl RedactionTally {
@@ -211,6 +222,97 @@ fn classify_body_key(key: &str, extra: &[String]) -> Option<Placeholder> {
     None
 }
 
+/// Classify a key/value pair: first by key name (semantic placeholder), then,
+/// if the name looks innocent, by the *value* (high-entropy fallback). The
+/// bool is `true` when the catch came from the entropy pass — so the caller
+/// can tally it separately. This is what plugs "a real secret stored under a
+/// boring key like `data` or `x`".
+fn classify_pair(key: &str, value: &str, extra: &[String]) -> Option<(Placeholder, bool)> {
+    if let Some(ph) = classify_body_key(key, extra) {
+        return Some((ph, false));
+    }
+    if looks_like_secret_value(value) {
+        return Some((Placeholder::Secret, true));
+    }
+    None
+}
+
+/// Shannon entropy of `s` in bits per byte. Higher = more random-looking.
+/// Random base64 trends ~5–6, hex ~4, English prose ~1–2.
+fn shannon_bits_per_char(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for b in s.bytes() {
+        counts[b as usize] += 1;
+    }
+    // Values we score are short tokens; saturate to u32 to keep the cast exact.
+    let n = f64::from(u32::try_from(s.len()).unwrap_or(u32::MAX));
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+fn is_base64ish_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+}
+
+/// A JWT is three base64url segments joined by dots. We treat any such shape
+/// as a token regardless of the surrounding key name.
+fn is_jwt_shape(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| p.len() >= 8 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+}
+
+/// Heuristic: does `v` look like a high-entropy credential even though its key
+/// name didn't match a keyword? Deliberately conservative — it must be a long,
+/// whitespace-free, base64/hex-charset token mixing ≥3 character classes and
+/// carry real entropy. That skips UUIDs and lowercase-hex IDs (2 classes),
+/// slugs, numbers, and prose, while catching API keys / access tokens / JWTs.
+/// A false positive costs the user one manual edit; a missed secret is worse.
+fn looks_like_secret_value(v: &str) -> bool {
+    let s = v.trim();
+    if s.len() < 24 {
+        return false;
+    }
+    if is_jwt_shape(s) {
+        return true;
+    }
+    // Single token only — any whitespace means it's prose / a sentence.
+    if s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if !s.bytes().all(is_base64ish_byte) {
+        return false;
+    }
+    let (mut lower, mut upper, mut digit, mut special) = (false, false, false, false);
+    for b in s.bytes() {
+        if b.is_ascii_lowercase() {
+            lower = true;
+        } else if b.is_ascii_uppercase() {
+            upper = true;
+        } else if b.is_ascii_digit() {
+            digit = true;
+        } else {
+            special = true;
+        }
+    }
+    let classes = u8::from(lower) + u8::from(upper) + u8::from(digit) + u8::from(special);
+    if classes < 3 {
+        return false;
+    }
+    shannon_bits_per_char(s) >= 3.5
+}
+
 fn redact_headers(headers: &mut [KeyValue], policy: &Policy, tally: &mut RedactionTally) {
     let secret_names = header_name_set(&policy.extra_header_names);
     for h in headers.iter_mut() {
@@ -218,6 +320,12 @@ fn redact_headers(headers: &mut [KeyValue], policy: &Policy, tally: &mut Redacti
         if secret_names.contains(&k) {
             h.value = pick_header_placeholder(&k).as_str().into();
             tally.headers += 1;
+        } else if looks_like_secret_value(&h.value) {
+            // Innocuous-looking header name, secret-looking value (custom auth
+            // header under a non-obvious name, signed token, etc.).
+            h.value = Placeholder::Secret.as_str().into();
+            tally.headers += 1;
+            tally.high_entropy += 1;
         }
     }
 }
@@ -233,9 +341,10 @@ fn pick_header_placeholder(lower_name: &str) -> Placeholder {
 
 fn redact_params(params: &mut [KeyValue], policy: &Policy, tally: &mut RedactionTally) {
     for p in params.iter_mut() {
-        if let Some(ph) = classify_body_key(&p.key, &policy.extra_body_keywords) {
+        if let Some((ph, by_entropy)) = classify_pair(&p.key, &p.value, &policy.extra_body_keywords) {
             p.value = ph.as_str().into();
             tally.query_params += 1;
+            tally.high_entropy += usize::from(by_entropy);
         }
     }
 }
@@ -283,15 +392,29 @@ fn redact_body(
     tally: &mut RedactionTally,
 ) {
     match body_type {
-        BodyType::None | BodyType::Raw => {} // raw bytes — can't introspect safely
+        BodyType::None => {}
+        BodyType::Raw => {
+            // Raw bytes can be anything (XML, a JWT, a signed blob) — we can't
+            // parse a key/value structure, and blindly substituting could
+            // corrupt the payload. So we leave it untouched but flag it, and
+            // scan for a token-shaped run so the export warning can say whether
+            // it *looks* like it carries a secret.
+            if !body_content.trim().is_empty() {
+                tally.raw_body_present = true;
+                tally.raw_body_suspected_secret = body_content
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '=' | ',' | ';' | ')' | '('))
+                    .any(looks_like_secret_value);
+            }
+        }
         // GraphQL `body_content` is a `{query, variables}` JSON object — walk
         // it like any JSON body (best-effort; variables stay as raw text).
         BodyType::Json | BodyType::GraphQl => {
             if let Ok(mut v) = serde_json::from_str::<Value>(body_content) {
-                let count = redact_json_value(&mut v, &policy.extra_body_keywords);
+                let (count, by_entropy) = redact_json_value(&mut v, &policy.extra_body_keywords);
                 if count > 0 {
                     *body_content = serde_json::to_string_pretty(&v).unwrap_or_else(|_| body_content.clone());
                     tally.body_fields += count;
+                    tally.high_entropy += by_entropy;
                 }
             }
             // If parse failed, body stays as-is. The user might have a JSONC
@@ -303,9 +426,12 @@ fn redact_body(
             if let Ok(mut rows) = serde_json::from_str::<Vec<KeyValue>>(body_content) {
                 let mut changed = false;
                 for r in &mut rows {
-                    if let Some(ph) = classify_body_key(&r.key, &policy.extra_body_keywords) {
+                    if let Some((ph, by_entropy)) =
+                        classify_pair(&r.key, &r.value, &policy.extra_body_keywords)
+                    {
                         r.value = ph.as_str().into();
                         tally.body_fields += 1;
+                        tally.high_entropy += usize::from(by_entropy);
                         changed = true;
                     }
                 }
@@ -329,9 +455,12 @@ fn redact_body(
                             }
                         }
                         _ => {
-                            if let Some(ph) = classify_body_key(&r.key, &policy.extra_body_keywords) {
+                            if let Some((ph, by_entropy)) =
+                                classify_pair(&r.key, &r.value, &policy.extra_body_keywords)
+                            {
                                 r.value = ph.as_str().into();
                                 tally.body_fields += 1;
+                                tally.high_entropy += usize::from(by_entropy);
                                 changed = true;
                             }
                         }
@@ -347,10 +476,12 @@ fn redact_body(
     }
 }
 
-/// Walk a JSON tree, replacing values whose key matches a secret keyword.
-/// Returns the number of replacements made.
-fn redact_json_value(v: &mut Value, extras: &[String]) -> usize {
-    fn walk(v: &mut Value, extras: &[String], count: &mut usize) {
+/// Walk a JSON tree, replacing values whose key matches a secret keyword, and
+/// — as a fallback — any *string leaf* whose value looks like a high-entropy
+/// secret regardless of its key. Returns `(total replacements, of which by the
+/// entropy fallback)`.
+fn redact_json_value(v: &mut Value, extras: &[String]) -> (usize, usize) {
+    fn walk(v: &mut Value, extras: &[String], count: &mut usize, entropy: &mut usize) {
         match v {
             Value::Object(map) => {
                 for (k, child) in map.iter_mut() {
@@ -359,22 +490,28 @@ fn redact_json_value(v: &mut Value, extras: &[String]) -> usize {
                         // nested object, that's still considered the secret.
                         *child = Value::String(ph.as_str().into());
                         *count += 1;
+                    } else if matches!(child, Value::String(s) if looks_like_secret_value(s)) {
+                        // Innocent key, secret-looking value.
+                        *child = Value::String(Placeholder::Secret.as_str().into());
+                        *count += 1;
+                        *entropy += 1;
                     } else {
-                        walk(child, extras, count);
+                        walk(child, extras, count, entropy);
                     }
                 }
             }
             Value::Array(arr) => {
                 for child in arr.iter_mut() {
-                    walk(child, extras, count);
+                    walk(child, extras, count, entropy);
                 }
             }
             _ => {}
         }
     }
     let mut count = 0;
-    walk(v, extras, &mut count);
-    count
+    let mut entropy = 0;
+    walk(v, extras, &mut count, &mut entropy);
+    (count, entropy)
 }
 
 // Mirror of the executor's multipart row shape — kept local because
@@ -586,6 +723,122 @@ mod tests {
         let (red, t) = redact_request(&req, &Policy::default());
         assert_eq!(red.body_content, "{not json");
         assert_eq!(t.body_fields, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // High-entropy value pass (M3): catch secrets stored under innocent keys.
+    // -----------------------------------------------------------------------
+
+    // Synthetic high-entropy fixture: random base64-ish, NO provider prefix —
+    // a real `sk_live_…`/`AKIA…` shape trips GitHub push-protection scanners
+    // even as a test value. This must still satisfy `looks_like_secret_value`
+    // (len ≥ 24, ≥3 char classes, Shannon ≥ 3.5).
+    const SECRETY: &str = "Qz7Z3kRtVx9LmWp4Yb2Nc8Hf5Jg0Ds1Ka6Ew";
+    const JWT: &str = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+
+    #[test]
+    fn entropy_pass_redacts_secret_under_innocent_json_key() {
+        let mut req = r("x");
+        req.body_type = BodyType::Json;
+        req.body_content =
+            format!(r#"{{"data":"{SECRETY}","note":"a short harmless note"}}"#);
+        let (red, t) = redact_request(&req, &Policy::default());
+        let v: serde_json::Value = serde_json::from_str(&red.body_content).unwrap();
+        assert_eq!(v["data"], "<your-secret>", "high-entropy value caught by value pass");
+        assert_eq!(v["note"], "a short harmless note", "prose left alone");
+        assert_eq!(t.body_fields, 1);
+        assert_eq!(t.high_entropy, 1);
+    }
+
+    #[test]
+    fn entropy_pass_redacts_jwt_under_innocent_key() {
+        let mut req = r("x");
+        req.body_type = BodyType::Json;
+        req.body_content = format!(r#"{{"value":"{JWT}"}}"#);
+        let (red, t) = redact_request(&req, &Policy::default());
+        let v: serde_json::Value = serde_json::from_str(&red.body_content).unwrap();
+        assert_eq!(v["value"], "<your-secret>");
+        assert_eq!(t.high_entropy, 1);
+    }
+
+    #[test]
+    fn entropy_pass_redacts_secret_query_param_under_innocent_key() {
+        let mut req = r("x");
+        req.params = vec![
+            KeyValue { key: "q".into(), value: SECRETY.into(), enabled: true },
+            KeyValue { key: "page".into(), value: "2".into(), enabled: true },
+        ];
+        let (red, t) = redact_request(&req, &Policy::default());
+        assert_eq!(red.params[0].value, "<your-secret>");
+        assert_eq!(red.params[1].value, "2");
+        assert_eq!(t.query_params, 1);
+        assert_eq!(t.high_entropy, 1);
+    }
+
+    #[test]
+    fn entropy_pass_redacts_secret_header_under_innocent_name() {
+        let mut req = r("x");
+        req.headers = vec![KeyValue { key: "X-Signature".into(), value: SECRETY.into(), enabled: true }];
+        let (red, t) = redact_request(&req, &Policy::default());
+        assert_eq!(red.headers[0].value, "<your-secret>");
+        assert_eq!(t.headers, 1);
+        assert_eq!(t.high_entropy, 1);
+    }
+
+    #[test]
+    fn entropy_pass_does_not_flag_uuids_or_low_entropy_values() {
+        let mut req = r("x");
+        req.body_type = BodyType::Json;
+        // UUID (lowercase hex + hyphen = 2 char classes), a long slug, an
+        // ISO timestamp, a big plain integer — all non-secret, must survive.
+        req.body_content = r#"{
+            "id":"550e8400-e29b-41d4-a716-446655440000",
+            "slug":"a-very-long-resource-slug-identifier",
+            "ts":"2026-06-02T12:00:00.000Z",
+            "count":"123456789012345678901234567890"
+        }"#
+        .into();
+        let (red, t) = redact_request(&req, &Policy::default());
+        let v: serde_json::Value = serde_json::from_str(&red.body_content).unwrap();
+        assert_eq!(v["id"], "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(v["slug"], "a-very-long-resource-slug-identifier");
+        assert_eq!(v["ts"], "2026-06-02T12:00:00.000Z");
+        assert_eq!(v["count"], "123456789012345678901234567890");
+        assert_eq!(t.total(), 0, "no false positives");
+        assert_eq!(t.high_entropy, 0);
+    }
+
+    #[test]
+    fn raw_body_is_flagged_and_secret_is_suspected() {
+        let mut req = r("x");
+        req.body_type = BodyType::Raw;
+        req.body_content = format!("<root><token>{SECRETY}</token></root>");
+        let (red, t) = redact_request(&req, &Policy::default());
+        // Raw content is left verbatim (we can't safely rewrite it)...
+        assert_eq!(red.body_content, req.body_content);
+        // ...but it's flagged, and the token shape is spotted.
+        assert!(t.raw_body_present);
+        assert!(t.raw_body_suspected_secret);
+        assert_eq!(t.total(), 0, "raw is never counted as redacted");
+    }
+
+    #[test]
+    fn raw_body_without_token_is_flagged_but_not_suspected() {
+        let mut req = r("x");
+        req.body_type = BodyType::Raw;
+        req.body_content = "<note>just a plain harmless message</note>".into();
+        let (_, t) = redact_request(&req, &Policy::default());
+        assert!(t.raw_body_present);
+        assert!(!t.raw_body_suspected_secret);
+    }
+
+    #[test]
+    fn empty_raw_body_is_not_flagged() {
+        let mut req = r("x");
+        req.body_type = BodyType::Raw;
+        req.body_content = "   ".into();
+        let (_, t) = redact_request(&req, &Policy::default());
+        assert!(!t.raw_body_present);
     }
 
     #[test]

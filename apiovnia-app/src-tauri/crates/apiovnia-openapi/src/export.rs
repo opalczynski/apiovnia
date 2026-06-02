@@ -101,6 +101,22 @@ pub fn export_collection(
             continue;
         }
 
+        // Raw bodies couldn't be introspected by the redactor — surface that
+        // so the user knows this one payload was shipped verbatim.
+        if tally.raw_body_present {
+            if tally.raw_body_suspected_secret {
+                warnings.push(format!(
+                    "request '{}': raw body was NOT redacted and looks like it contains a high-entropy secret — review it before sharing the export",
+                    req.name
+                ));
+            } else {
+                warnings.push(format!(
+                    "request '{}': raw body was shipped verbatim (raw payloads can't be auto-redacted) — verify it carries no secrets",
+                    req.name
+                ));
+            }
+        }
+
         let (server_url, path) = split_url(&req.url, &mut warnings, &req.name);
         if let Some(srv) = server_url {
             servers_seen.insert(srv);
