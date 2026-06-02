@@ -287,4 +287,55 @@ mod tests {
         assert!(out.url.contains("{{base_url}}"));
         assert!(out.body_content.contains("{{token}}"));
     }
+
+    // -----------------------------------------------------------------------
+    // Adversarial inputs (L2 regression guard)
+    //
+    // The resolver is PURE string substitution and deliberately does NOT
+    // sanitize values — the executor is the guard (`HeaderValue::from_str`
+    // rejects CRLF, `ensure_supported_scheme` rejects non-http(s) schemes).
+    // These tests pin that contract so a future "helpful" sanitization added
+    // here can't silently diverge from what the executor relies on, and so a
+    // regression that starts *mangling* hostile input (masking the real bug)
+    // gets caught.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn crlf_in_var_is_spliced_verbatim_not_neutralized() {
+        let b = base();
+        let env = EnvironmentId::new();
+        let mut o = over_for(&b, &env);
+        o.headers = Some(vec![KeyValue {
+            key: "X-Trace".into(),
+            value: "{{evil}}".into(),
+            enabled: true,
+        }]);
+        let mut vars = HashMap::new();
+        vars.insert("evil".into(), "ok\r\nX-Injected: pwned".into());
+        let out = resolve_request(&b, Some(&o), &vars);
+        // Verbatim: the resolver does not strip the CRLF. Header injection is
+        // stopped downstream by HeaderValue::from_str, not here.
+        assert_eq!(out.headers[0].value, "ok\r\nX-Injected: pwned");
+    }
+
+    #[test]
+    fn scheme_swap_via_var_is_spliced_verbatim() {
+        let mut b = base();
+        b.url = "{{base}}/data".into();
+        let mut vars = HashMap::new();
+        vars.insert("base".into(), "file:///etc/passwd".into());
+        let out = resolve_request(&b, None, &vars);
+        // The resolver happily builds a file: URL — the executor refuses it.
+        assert_eq!(out.url, "file:///etc/passwd/data");
+    }
+
+    #[test]
+    fn crlf_in_url_var_is_spliced_verbatim() {
+        let mut b = base();
+        b.url = "https://host/{{path}}".into();
+        let mut vars = HashMap::new();
+        vars.insert("path".into(), "a\r\nHost: evil".into());
+        let out = resolve_request(&b, None, &vars);
+        assert_eq!(out.url, "https://host/a\r\nHost: evil");
+    }
 }

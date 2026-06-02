@@ -72,6 +72,12 @@ impl Executor {
         let started = Instant::now();
 
         let mut url = Url::parse(req.url.trim())?;
+        // Refuse non-http(s) schemes up front. The redirect chain already does
+        // this per hop, but the *initial* URL is interpolated from `{{var}}`
+        // env values — a var that swaps the scheme (base URL →
+        // `file:///etc/passwd`) must fail clean here, not get handed to reqwest
+        // and depend on it happening to lack the transport.
+        ensure_supported_scheme(&url)?;
         attach_query_params(&mut url, &req.params);
 
         // GraphQL-over-HTTP GET: the {query, variables} envelope rides the URL
@@ -240,12 +246,12 @@ impl Executor {
             };
 
             let next_url = current_url.join(location)?;
-            if next_url.scheme() != "http" && next_url.scheme() != "https" {
-                return Err(ExecutionError::InvalidRequest(format!(
+            ensure_supported_scheme(&next_url).map_err(|_| {
+                ExecutionError::InvalidRequest(format!(
                     "redirect to unsupported scheme {:?}",
                     next_url.scheme()
-                )));
-            }
+                ))
+            })?;
             if hops >= self.max_redirects {
                 return Err(ExecutionError::TooManyRedirects(self.max_redirects));
             }
@@ -349,6 +355,18 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Ve
         buf.extend_from_slice(&chunk);
     }
     Ok((buf, truncated))
+}
+
+/// Only `http`/`https` are dispatched. Any other scheme (`file:`, `ftp:`,
+/// `data:`, `gopher:`, …) is refused — used for both the initial URL and every
+/// redirect hop so a scheme swap can't reach a non-HTTP transport.
+fn ensure_supported_scheme(url: &Url) -> Result<()> {
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        other => Err(ExecutionError::InvalidRequest(format!(
+            "unsupported URL scheme {other:?} (only http/https are allowed)"
+        ))),
+    }
 }
 
 /// Classify a body buffer into a [`ResponseBodyKind`] + its string form
