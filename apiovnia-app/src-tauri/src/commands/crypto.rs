@@ -45,6 +45,21 @@ fn crypto_err(e: CryptoError) -> StorageError {
     StorageError::Crypto(e.to_string())
 }
 
+/// Argon2id derivation is CPU-bound — it hashes through ~19 MiB and takes tens
+/// of milliseconds. Calling it directly in a `#[tauri::command] async fn` blocks
+/// the Tokio worker for that whole window (every unlock / enable / disable), so
+/// push it onto the blocking pool. Takes owned inputs so nothing is borrowed
+/// across the await.
+async fn derive_key_blocking(
+    password: String,
+    salt: Vec<u8>,
+    kdf: KdfParams,
+) -> std::result::Result<EnvKey, CryptoError> {
+    tokio::task::spawn_blocking(move || derive_key(&password, &salt, kdf))
+        .await
+        .map_err(|e| CryptoError::Argon2(format!("key-derivation task failed: {e}")))?
+}
+
 /// Return a fresh copy of the session key for `env_id`, or `EnvLocked` if
 /// the env isn't unlocked. The copy lives in its own buffer, zeroed on drop;
 /// the canonical copy stays inside the session store.
@@ -200,7 +215,9 @@ pub async fn enable_env_encryption(
     // New envs seal under the current baseline; we persist it so a future
     // baseline bump never re-derives a different key for this env.
     let kdf = KdfParams::CURRENT;
-    let key = derive_key(&password, &salt, kdf).map_err(crypto_err)?;
+    let key = derive_key_blocking(password, salt.to_vec(), kdf)
+        .await
+        .map_err(crypto_err)?;
     let password_check = make_password_check(&key).map_err(crypto_err)?;
 
     // Snapshot everything we need to migrate before opening the tx so we
@@ -289,7 +306,9 @@ pub async fn disable_env_encryption(
         iters: meta.kdf_iters,
         parallelism: meta.kdf_parallelism,
     };
-    let key = derive_key(&password, &meta.salt, kdf).map_err(crypto_err)?;
+    let key = derive_key_blocking(password, meta.salt.clone(), kdf)
+        .await
+        .map_err(crypto_err)?;
     if !verify_password_check(&meta.password_check, &key) {
         return Err(StorageError::Crypto("wrong password".into()));
     }
@@ -361,7 +380,9 @@ pub async fn unlock_env(
         iters: meta.kdf_iters,
         parallelism: meta.kdf_parallelism,
     };
-    let key = derive_key(&password, &meta.salt, kdf).map_err(crypto_err)?;
+    let key = derive_key_blocking(password, meta.salt.clone(), kdf)
+        .await
+        .map_err(crypto_err)?;
     if !verify_password_check(&meta.password_check, &key) {
         return Err(StorageError::Crypto("wrong password".into()));
     }
