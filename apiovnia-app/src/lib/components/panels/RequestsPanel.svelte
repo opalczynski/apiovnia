@@ -7,6 +7,7 @@
   import Popover from "$lib/components/ui/Popover.svelte";
   import { app, SNIPPET_FORMATS, snippetFormatLabel } from "$lib/stores/app.svelte";
   import { dialogs } from "$lib/stores/dialogs.svelte";
+  import { debounced } from "$lib/utils/debounce.svelte";
   import type { HttpMethod, RequestSummary } from "$lib/types/domain";
 
   // ---------------------------------------------------------------------------
@@ -29,7 +30,10 @@
   let methodMenuOpen = $state(false);
   let methodBtnEl: HTMLButtonElement | undefined = $state();
 
-  const q = $derived(filterText.trim().toLowerCase());
+  // Input is bound to `filterText` (instant); the list filter runs off the
+  // debounced copy so a large collection isn't re-filtered on every keystroke.
+  const filterDebounced = debounced(() => filterText, 180);
+  const q = $derived(filterDebounced.value.trim().toLowerCase());
 
   const filtered = $derived.by(() =>
     app.requests.filter((r) => {

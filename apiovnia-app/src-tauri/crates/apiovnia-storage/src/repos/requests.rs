@@ -43,6 +43,27 @@ impl RequestRepo {
         rows.into_iter().map(SummaryRow::try_into_domain).collect()
     }
 
+    /// Every full request in a collection, in one query — bodies, headers,
+    /// params, and auth included. `list_in_collection` returns slim summaries
+    /// for the UI; this is for callers that need the whole row for every
+    /// request (`OpenAPI` export), avoiding a `list` + N× `get` round-trip.
+    pub async fn list_full_in_collection(
+        pool: &SqlitePool,
+        collection_id: &CollectionId,
+    ) -> Result<Vec<Request>> {
+        let rows = sqlx::query_as::<_, FullRow>(
+            "SELECT id, collection_id, name, method, url, headers_json, params_json, \
+                    body_type, body_content, auth_json, sort_order, created_at, updated_at \
+             FROM requests WHERE collection_id = ? \
+             ORDER BY sort_order ASC, created_at ASC",
+        )
+        .bind(collection_id.as_str())
+        .fetch_all(pool)
+        .await?;
+
+        rows.into_iter().map(FullRow::try_into_domain).collect()
+    }
+
     pub async fn get(pool: &SqlitePool, id: &RequestId) -> Result<Request> {
         let row = sqlx::query_as::<_, FullRow>(
             "SELECT id, collection_id, name, method, url, headers_json, params_json, \

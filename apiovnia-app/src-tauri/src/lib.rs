@@ -9,6 +9,7 @@ mod commands;
 
 use std::path::PathBuf;
 
+use apiovnia_core::Limits;
 use apiovnia_http::{Executor, ExecutorConfig};
 use apiovnia_storage::Db;
 use tauri::{async_runtime, Manager};
@@ -31,11 +32,16 @@ pub fn run() {
                 ))
             })?;
 
-            let executor = Executor::new(&ExecutorConfig::default()).map_err(|e| {
+            // Single source of size/count caps for the whole app. Phase 12
+            // (Settings) will load user overrides here; for now it's the
+            // frozen baseline. The executor bakes its body caps from the same
+            // value the import path reads at runtime.
+            let limits = Limits::DEFAULT;
+            let executor = Executor::new(&ExecutorConfig::from_limits(limits)).map_err(|e| {
                 Box::<dyn std::error::Error>::from(format!("failed to init http executor: {e}"))
             })?;
 
-            app.manage(AppState::new(db, executor));
+            app.manage(AppState::new(db, executor, limits));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

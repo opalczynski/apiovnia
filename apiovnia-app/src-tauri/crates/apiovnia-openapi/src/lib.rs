@@ -9,6 +9,8 @@ pub mod import;
 pub mod redact;
 
 pub use export::{export_collection, ExportError, ExportResult, ExportRow};
-pub use import::{import_document, ImportError, ImportResult, ImportRow};
+pub use import::{
+    import_document, import_document_with_limits, ImportError, ImportResult, ImportRow,
+};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -19,6 +19,8 @@ pub use result::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Cap on the body we store in history / send to the frontend. Anything past
-/// this is truncated and `body_truncated` is flagged.
-pub const BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Default cap on the response body we buffer into RAM / send to the frontend.
+/// Anything past this is truncated and `body_truncated` is flagged. The live
+/// limit is configurable via [`ExecutorConfig`] (sourced from
+/// `apiovnia_core::Limits`); this const is just the frozen baseline.
+pub const BODY_LIMIT_BYTES: usize = apiovnia_core::Limits::DEFAULT.response_body_bytes;

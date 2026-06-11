@@ -11,7 +11,7 @@ use std::path::Path;
 
 use apiovnia_core::ids::{CollectionId, ProjectId};
 use apiovnia_openapi::{
-    export_collection, import_document,
+    export_collection, import_document_with_limits,
     redact::{redact_request, Policy},
     ExportError, ExportResult, ExportRow, ImportError, ImportResult, ImportRow,
 };
@@ -40,6 +40,8 @@ pub enum OpenApiError {
     Export(#[from] ExportError),
     #[error("io: {0}")]
     Io(String),
+    #[error("file too large: {size} bytes exceeds the {max}-byte import limit")]
+    TooLarge { size: u64, max: u64 },
 }
 
 impl Serialize for OpenApiError {
@@ -115,12 +117,37 @@ pub async fn import_openapi(
     project_id: ProjectId,
     file_path: String,
 ) -> Result<ImportResultDto, OpenApiError> {
-    let source = std::fs::read_to_string(&file_path).map_err(|e| OpenApiError::Io(e.to_string()))?;
+    // Size-guard BEFORE reading. The import path has no streaming parser
+    // (oas3 buffers the whole spec), so a hostile or auto-generated multi-GB
+    // spec — or a YAML anchor/alias bomb that expands during parsing — must be
+    // refused here, before the bytes are slurped into RAM or handed to the
+    // parser at all. `metadata` is one stat() call; cheap.
+    let max = state.limits.import_file_bytes;
+    let meta = tokio::fs::metadata(&file_path)
+        .await
+        .map_err(|e| OpenApiError::Io(e.to_string()))?;
+    if meta.len() > max {
+        return Err(OpenApiError::TooLarge {
+            size: meta.len(),
+            max,
+        });
+    }
+
+    // Async read — `tokio::fs` offloads the blocking syscall to the pool so we
+    // don't stall the worker on a slow disk.
+    let source = tokio::fs::read_to_string(&file_path)
+        .await
+        .map_err(|e| OpenApiError::Io(e.to_string()))?;
 
     // The frontend has the project id; we pre-allocate the collection id
     // here so the import + persistence path can wire it through cleanly.
     let collection_id = CollectionId::new();
-    let parsed = import_document(&source, &project_id, collection_id.clone())?;
+    let parsed = import_document_with_limits(
+        &source,
+        &project_id,
+        collection_id.clone(),
+        state.limits.import_max_operations,
+    )?;
 
     persist_import(&state, &parsed).await?;
 
@@ -151,14 +178,8 @@ pub async fn export_collection_openapi(
     let collection = CollectionRepo::get(pool, &collection_id).await?;
     // Project name powers the suggested filename `{project}_{collection}.yaml`.
     let project = ProjectRepo::get(pool, &collection.project_id).await?;
-    let summaries = RequestRepo::list_in_collection(pool, &collection_id).await?;
-
-    // Load full request bodies — summaries only have name/method/url.
-    let mut full_requests = Vec::with_capacity(summaries.len());
-    for s in summaries {
-        let req = RequestRepo::get(pool, &s.id).await?;
-        full_requests.push(req);
-    }
+    // Full rows in one query (was list + N× get — the audit's N+1).
+    let full_requests = RequestRepo::list_full_in_collection(pool, &collection_id).await?;
 
     // Redact each request with the default policy (Phase 11 will pass a
     // user-customised one through here).
@@ -197,7 +218,11 @@ pub async fn export_collection_openapi(
 /// Doesn't append, doesn't validate path beyond what the OS does.
 #[tauri::command]
 pub async fn save_text_file(path: String, contents: String) -> Result<(), OpenApiError> {
-    std::fs::write(&path, contents).map_err(|e| OpenApiError::Io(e.to_string()))
+    // `tokio::fs` offloads the blocking write to the pool so the Tokio worker
+    // isn't stalled on a slow disk while saving an export / log file.
+    tokio::fs::write(&path, contents)
+        .await
+        .map_err(|e| OpenApiError::Io(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------

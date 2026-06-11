@@ -64,17 +64,43 @@ pub struct ImportRow {
 ///
 /// `project_id` and `collection_id` are pre-allocated by the caller (the
 /// IPC layer) so the new collection links up cleanly without a roundtrip
-/// to the DB layer.
+/// to the DB layer. The number of requests materialized is capped at the
+/// default ([`apiovnia_core::Limits::DEFAULT`]`.import_max_operations`); use
+/// [`import_document_with_limits`] to pass an explicit cap.
+///
+/// # Errors
+///
+/// Returns [`ImportError::Parse`] when neither the YAML nor JSON parser
+/// can make sense of `source`.
+pub fn import_document(
+    source: &str,
+    project_id: &ProjectId,
+    collection_id: CollectionId,
+) -> Result<ImportResult, ImportError> {
+    import_document_with_limits(
+        source,
+        project_id,
+        collection_id,
+        apiovnia_core::Limits::DEFAULT.import_max_operations,
+    )
+}
+
+/// Same as [`import_document`] but with an explicit cap on how many requests
+/// (operations) are materialized. Past `max_operations` the walk stops and a
+/// warning is recorded — defense-in-depth so a pathological spec (millions of
+/// paths) can't drive unbounded `Request` allocation even if it slipped under
+/// the file-size cap. The IPC layer passes the app's configured limit.
 ///
 /// # Errors
 ///
 /// Returns [`ImportError::Parse`] when neither the YAML nor JSON parser
 /// can make sense of `source`.
 #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
-pub fn import_document(
+pub fn import_document_with_limits(
     source: &str,
     project_id: &ProjectId,
     collection_id: CollectionId,
+    max_operations: usize,
 ) -> Result<ImportResult, ImportError> {
     let spec = parse_any(source)?;
     let now = epoch_millis_now();
@@ -107,8 +133,13 @@ pub fn import_document(
 
     if let Some(paths) = &spec.paths {
         let mut order_offset: i64 = 0;
-        for (path, item) in paths {
+        let mut capped = false;
+        'walk: for (path, item) in paths {
             for (raw_method, op) in path_item_operations(item) {
+                if requests.len() >= max_operations {
+                    capped = true;
+                    break 'walk;
+                }
                 let Some(method) = parse_method(raw_method) else {
                     warnings.push(format!(
                         "skipped {raw_method} {path}: method not supported in Apiovnia"
@@ -177,6 +208,12 @@ pub fn import_document(
                 });
                 requests.push(request);
             }
+        }
+        if capped {
+            warnings.push(format!(
+                "import capped at {max_operations} requests — the spec defines more operations; \
+                 the rest were skipped. Split the spec or raise the import limit."
+            ));
         }
     } else {
         warnings.push("document has no paths".into());
@@ -1206,5 +1243,27 @@ paths: {}
 ";
         let out = import_document(yaml, &ProjectId::new(), CollectionId::new()).unwrap();
         assert_eq!(out.collection.name, "Imported");
+    }
+
+    #[test]
+    fn import_caps_operations_and_warns() {
+        // MINIMAL defines 2 operations; cap at 1 → only 1 request, plus a
+        // warning that the rest were skipped.
+        let out = import_document_with_limits(MINIMAL, &ProjectId::new(), CollectionId::new(), 1)
+            .unwrap();
+        assert_eq!(out.requests.len(), 1);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("capped at 1 requests")),
+            "expected a cap warning, got {:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn import_under_cap_has_no_cap_warning() {
+        let out = import_document_with_limits(MINIMAL, &ProjectId::new(), CollectionId::new(), 1000)
+            .unwrap();
+        assert_eq!(out.requests.len(), 2);
+        assert!(!out.warnings.iter().any(|w| w.contains("capped at")));
     }
 }
