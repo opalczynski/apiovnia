@@ -11,7 +11,9 @@ use apiovnia_core::{
     model::EnvOverride,
     resolve_request, SnippetFormat,
 };
-use apiovnia_http::{ExecutionError, ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest};
+use apiovnia_http::{
+    DownloadResult, ExecutionError, ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest,
+};
 use apiovnia_storage::{
     repos::history::{HistoryEntry, NewHistoryEntry},
     EnvVariableRepo, EnvironmentRepo, HistoryRepo, OverrideRepo, RequestRepo, StorageError,
@@ -362,6 +364,30 @@ pub async fn build_request_snippet(
     let (over, vars, _encrypted) = load_env_context(&state, &request_id, env_id.as_ref()).await?;
     let resolved = resolve_request(&base, over.as_ref(), &vars);
     Ok(format.render(&resolved))
+}
+
+/// Run the request and stream the response body straight to `dest_path` on
+/// disk, chunk by chunk — the body never accumulates in memory, so the
+/// download is bounded by disk, not RAM. Shares the resolve + decrypt path
+/// with `execute_request` (encrypted envs authenticate the same way), but
+/// deliberately writes NO history row: this is an explicit user export, and
+/// the bytes land in the file the user chose, not our at-rest DB.
+#[tauri::command]
+pub async fn download_request(
+    state: State<'_, AppState>,
+    request_id: RequestId,
+    env_id: Option<EnvironmentId>,
+    dest_path: String,
+) -> Result<DownloadResult, ExecuteError> {
+    let pool = state.db.pool();
+    let base = RequestRepo::get(pool, &request_id).await?;
+    let (over, vars, _encrypted) = load_env_context(&state, &request_id, env_id.as_ref()).await?;
+    let resolved = resolve_request(&base, over.as_ref(), &vars);
+    let result = state
+        .executor
+        .execute_to_file(&resolved, std::path::Path::new(&dest_path))
+        .await?;
+    Ok(result)
 }
 
 /// Shared resolution + (when encrypted) decryption path. Returns the

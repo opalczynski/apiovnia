@@ -38,6 +38,8 @@ export const IC = {
     "<path d='M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z'/><path d='m15 5 4 4'/>",
   trash:
     "<path d='M3 6h18'/><path d='M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/><path d='M19 6 17.5 20a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2L5 6'/>",
+  download:
+    "<path d='M12 3v12'/><polyline points='7 10 12 15 17 10'/><path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/>",
 } as const;
 
 export type IconName = keyof typeof IC;

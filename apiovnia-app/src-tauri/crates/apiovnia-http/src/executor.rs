@@ -60,10 +60,24 @@ impl Executor {
         })
     }
 
-    pub async fn execute(&self, req: &Request) -> Result<ExecutionResult> {
+    /// Build + send the request (resolving GraphQL-GET URL folding, auth,
+    /// headers, body) and follow redirects, returning the live response plus
+    /// the `sent` snapshot and a start instant. Shared prelude for both
+    /// `execute` (buffer the body for display) and `execute_to_file` (stream
+    /// it to disk) — neither has consumed the body yet.
+    async fn dispatch(
+        &self,
+        req: &Request,
+    ) -> Result<(reqwest::Response, SentRequest, Instant)> {
         let started = Instant::now();
 
         let mut url = Url::parse(req.url.trim())?;
+        // Refuse non-http(s) schemes up front. The redirect chain already does
+        // this per hop, but the *initial* URL is interpolated from `{{var}}`
+        // env values — a var that swaps the scheme (base URL →
+        // `file:///etc/passwd`) must fail clean here, not get handed to reqwest
+        // and depend on it happening to lack the transport.
+        ensure_supported_scheme(&url)?;
         attach_query_params(&mut url, &req.params);
 
         // GraphQL-over-HTTP GET: the {query, variables} envelope rides the URL
@@ -112,46 +126,27 @@ impl Executor {
         let resp = self
             .send_following_redirects(req, builder, &method, url)
             .await?;
+        Ok((resp, sent, started))
+    }
+
+    pub async fn execute(&self, req: &Request) -> Result<ExecutionResult> {
+        let (resp, sent, started) = self.dispatch(req).await?;
         let status = resp.status();
         let final_url = resp.url().to_string();
+        let headers = response_headers(&resp);
+        let content_type = response_content_type(&resp);
 
-        let headers: Vec<HeaderEntry> = resp
-            .headers()
-            .iter()
-            .map(|(n, v)| HeaderEntry {
-                name: n.as_str().to_ascii_lowercase(),
-                value: v.to_str().unwrap_or("").to_string(),
-            })
-            .collect();
-
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
-
-        let bytes = resp.bytes().await?;
-        let total_size = bytes.len() as u64;
-        let truncated = bytes.len() > BODY_LIMIT_BYTES;
-        let body_bytes = if truncated {
-            &bytes[..BODY_LIMIT_BYTES]
-        } else {
-            &bytes[..]
-        };
-
-        let (body_kind, body) = if body_bytes.is_empty() {
-            (ResponseBodyKind::Empty, String::new())
-        } else if is_text_like(content_type.as_deref()) {
-            match std::str::from_utf8(body_bytes) {
-                Ok(s) => (ResponseBodyKind::Text, s.to_string()),
-                Err(_) => (
-                    ResponseBodyKind::BinaryBase64,
-                    base64_encode(body_bytes),
-                ),
-            }
-        } else {
-            (ResponseBodyKind::BinaryBase64, base64_encode(body_bytes))
-        };
+        // Stream the body but stop once we've buffered the cap: a hostile or
+        // huge response — or a gzip bomb that decompresses to gigabytes —
+        // can no longer OOM us, because we never hold more than ~cap + one
+        // chunk in memory. For a truncated response we deliberately do NOT
+        // drain the rest, so `size_bytes` is the bytes we actually read (the
+        // true on-wire size is unknowable without downloading it, which is
+        // exactly what we're refusing to do). Use `execute_to_file` to keep
+        // the whole thing.
+        let (body_bytes, truncated) = read_body_capped(resp, BODY_LIMIT_BYTES).await?;
+        let total_size = body_bytes.len() as u64;
+        let (body_kind, body) = classify_body(&body_bytes, content_type.as_deref());
 
         Ok(ExecutionResult {
             status: status.as_u16(),
@@ -164,6 +159,49 @@ impl Executor {
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             size_bytes: total_size,
             final_url,
+            sent,
+        })
+    }
+
+    /// Run `req` and stream the response body straight to `dest`, chunk by
+    /// chunk — the bytes never accumulate in memory, so an arbitrarily large
+    /// download is bounded by disk, not RAM. Returns the response metadata
+    /// (no body) plus how many bytes were written.
+    pub async fn execute_to_file(
+        &self,
+        req: &Request,
+        dest: &std::path::Path,
+    ) -> Result<crate::result::DownloadResult> {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut resp, sent, started) = self.dispatch(req).await?;
+        let status = resp.status();
+        let final_url = resp.url().to_string();
+        let headers = response_headers(&resp);
+        let content_type = response_content_type(&resp);
+
+        let mut file = tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| ExecutionError::Io(e.to_string()))?;
+        let mut written: u64 = 0;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ExecutionError::Io(e.to_string()))?;
+            written += chunk.len() as u64;
+        }
+        file.flush()
+            .await
+            .map_err(|e| ExecutionError::Io(e.to_string()))?;
+
+        Ok(crate::result::DownloadResult {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or("").to_string(),
+            headers,
+            content_type,
+            final_url,
+            bytes_written: written,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             sent,
         })
     }
@@ -208,12 +246,12 @@ impl Executor {
             };
 
             let next_url = current_url.join(location)?;
-            if next_url.scheme() != "http" && next_url.scheme() != "https" {
-                return Err(ExecutionError::InvalidRequest(format!(
+            ensure_supported_scheme(&next_url).map_err(|_| {
+                ExecutionError::InvalidRequest(format!(
                     "redirect to unsupported scheme {:?}",
                     next_url.scheme()
-                )));
-            }
+                ))
+            })?;
             if hops >= self.max_redirects {
                 return Err(ExecutionError::TooManyRedirects(self.max_redirects));
             }
@@ -277,6 +315,72 @@ fn redirect_transition(status: u16, method: &Method) -> (Method, bool) {
                 (Method::GET, false)
             }
         }
+    }
+}
+
+/// Response headers in receive order, names lowercased.
+fn response_headers(resp: &reqwest::Response) -> Vec<HeaderEntry> {
+    resp.headers()
+        .iter()
+        .map(|(n, v)| HeaderEntry {
+            name: n.as_str().to_ascii_lowercase(),
+            value: v.to_str().unwrap_or("").to_string(),
+        })
+        .collect()
+}
+
+/// The response content-type, lowercased and stripped of parameters.
+fn response_content_type(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase())
+}
+
+/// Read the body chunk-by-chunk, stopping once `cap` bytes are buffered.
+/// Returns `(bytes, truncated)`. When truncated we stop reading immediately —
+/// the rest of the body is never pulled off the socket — so peak memory is
+/// bounded by `cap` plus one chunk regardless of how large (or how
+/// aggressively compressed) the response is.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Vec<u8>, bool)> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = cap.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((buf, truncated))
+}
+
+/// Only `http`/`https` are dispatched. Any other scheme (`file:`, `ftp:`,
+/// `data:`, `gopher:`, …) is refused — used for both the initial URL and every
+/// redirect hop so a scheme swap can't reach a non-HTTP transport.
+fn ensure_supported_scheme(url: &Url) -> Result<()> {
+    match url.scheme() {
+        "http" | "https" => Ok(()),
+        other => Err(ExecutionError::InvalidRequest(format!(
+            "unsupported URL scheme {other:?} (only http/https are allowed)"
+        ))),
+    }
+}
+
+/// Classify a body buffer into a [`ResponseBodyKind`] + its string form
+/// (UTF-8 text, or base64 for binary / invalid UTF-8).
+fn classify_body(body_bytes: &[u8], content_type: Option<&str>) -> (ResponseBodyKind, String) {
+    if body_bytes.is_empty() {
+        (ResponseBodyKind::Empty, String::new())
+    } else if is_text_like(content_type) {
+        match std::str::from_utf8(body_bytes) {
+            Ok(s) => (ResponseBodyKind::Text, s.to_string()),
+            Err(_) => (ResponseBodyKind::BinaryBase64, base64_encode(body_bytes)),
+        }
+    } else {
+        (ResponseBodyKind::BinaryBase64, base64_encode(body_bytes))
     }
 }
 
@@ -498,12 +602,22 @@ async fn apply_multipart(
                 let file_name = path
                     .file_name()
                     .map_or_else(|| r.key.clone(), |s| s.to_string_lossy().into_owned());
-                let bytes = tokio::fs::read(path).await.map_err(|e| {
+
+                // Stream the file off disk instead of reading it whole into a
+                // Vec — a multi-GB upload then never lands in the app's memory.
+                let meta = tokio::fs::metadata(path).await.map_err(|e| {
                     ExecutionError::InvalidRequest(format!(
-                        "failed to read multipart file {:?}: {e}",
+                        "failed to stat multipart file {:?}: {e}",
                         r.file_path
                     ))
                 })?;
+                let file = tokio::fs::File::open(path).await.map_err(|e| {
+                    ExecutionError::InvalidRequest(format!(
+                        "failed to open multipart file {:?}: {e}",
+                        r.file_path
+                    ))
+                })?;
+                let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
 
                 // Resolve MIME: explicit override > extension guess > octet-stream.
                 let mime = if r.content_type.is_empty() {
@@ -512,7 +626,8 @@ async fn apply_multipart(
                     r.content_type.clone()
                 };
 
-                let mut part = reqwest::multipart::Part::bytes(bytes).file_name(file_name);
+                let mut part = reqwest::multipart::Part::stream_with_length(body, meta.len())
+                    .file_name(file_name);
                 part = part.mime_str(&mime).map_err(|e| {
                     ExecutionError::InvalidRequest(format!(
                         "invalid mime {mime:?} for {:?}: {e}",

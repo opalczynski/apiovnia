@@ -26,6 +26,9 @@
   function send() {
     void app.executeActive();
   }
+  function download() {
+    void app.downloadActive();
+  }
   function onUrlKeydown(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
@@ -108,6 +111,18 @@
     {/if}
   </button>
 
+  <button
+    class="ap-btn icon dl"
+    onclick={download}
+    disabled={app.executing || !request.url.trim()}
+    title={request.url.trim()
+      ? "Send & save response to a file (streams to disk)"
+      : "Set a URL first"}
+    aria-label="Save response to file"
+  >
+    <Icon d={IC.download} />
+  </button>
+
   <EnvSelector onManage={onManageEnvs} />
 </div>
 
@@ -164,6 +179,11 @@
   .send {
     height: 30px;
     padding: 0 16px;
+  }
+  .dl {
+    height: 30px;
+    width: 30px;
+    flex-shrink: 0;
   }
   .spin {
     width: 12px;

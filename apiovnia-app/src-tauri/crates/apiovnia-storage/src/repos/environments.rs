@@ -19,11 +19,17 @@ pub struct EnvironmentRepo;
 
 /// The cryptographic metadata persisted with an encrypted env. `salt` is the
 /// Argon2id salt; `password_check` is the AES-256-GCM ciphertext of a fixed
-/// marker, used to verify the master password without storing it.
+/// marker, used to verify the master password without storing it. The three
+/// `kdf_*` fields are the Argon2id cost parameters this env was sealed under —
+/// stored so the key is always re-derived with the same cost, even after the
+/// app's default baseline is raised.
 #[derive(Debug, Clone)]
 pub struct EncryptionMeta {
     pub salt: Vec<u8>,
     pub password_check: Vec<u8>,
+    pub kdf_mem_kib: u32,
+    pub kdf_iters: u32,
+    pub kdf_parallelism: u32,
 }
 
 impl EnvironmentRepo {
@@ -116,17 +122,29 @@ impl EnvironmentRepo {
         pool: &SqlitePool,
         id: &EnvironmentId,
     ) -> Result<Option<EncryptionMeta>> {
-        let row = sqlx::query_as::<_, (Option<Vec<u8>>, Option<Vec<u8>>)>(
-            "SELECT salt, password_check FROM environments WHERE id = ?",
+        // COALESCE the KDF columns to the frozen legacy baseline (19456/2/1)
+        // so a sealed env from before migration 0003 — or any row that somehow
+        // lost its params — still opens with the cost it was actually sealed
+        // under. These literals must never change: they describe historical
+        // data, not the current default (which lives in `KdfParams::CURRENT`).
+        let row = sqlx::query_as::<_, (Option<Vec<u8>>, Option<Vec<u8>>, i64, i64, i64)>(
+            "SELECT salt, password_check, \
+                    COALESCE(kdf_mem_kib, 19456), \
+                    COALESCE(kdf_iters, 2), \
+                    COALESCE(kdf_parallelism, 1) \
+             FROM environments WHERE id = ?",
         )
         .bind(id.as_str())
         .fetch_optional(pool)
         .await?
         .ok_or(StorageError::NotFound)?;
         Ok(match row {
-            (Some(salt), Some(check)) => Some(EncryptionMeta {
+            (Some(salt), Some(check), mem, iters, par) => Some(EncryptionMeta {
                 salt,
                 password_check: check,
+                kdf_mem_kib: u32::try_from(mem).unwrap_or(19_456),
+                kdf_iters: u32::try_from(iters).unwrap_or(2),
+                kdf_parallelism: u32::try_from(par).unwrap_or(1),
             }),
             _ => None,
         })
@@ -143,11 +161,15 @@ impl EnvironmentRepo {
     ) -> Result<()> {
         let res = sqlx::query(
             "UPDATE environments \
-             SET is_encrypted = 1, requires_unlock = 1, salt = ?, password_check = ? \
+             SET is_encrypted = 1, requires_unlock = 1, salt = ?, password_check = ?, \
+                 kdf_mem_kib = ?, kdf_iters = ?, kdf_parallelism = ? \
              WHERE id = ?",
         )
         .bind(&meta.salt)
         .bind(&meta.password_check)
+        .bind(i64::from(meta.kdf_mem_kib))
+        .bind(i64::from(meta.kdf_iters))
+        .bind(i64::from(meta.kdf_parallelism))
         .bind(id.as_str())
         .execute(&mut **tx)
         .await?;
@@ -165,7 +187,8 @@ impl EnvironmentRepo {
     ) -> Result<()> {
         let res = sqlx::query(
             "UPDATE environments \
-             SET is_encrypted = 0, requires_unlock = 0, salt = NULL, password_check = NULL \
+             SET is_encrypted = 0, requires_unlock = 0, salt = NULL, password_check = NULL, \
+                 kdf_mem_kib = NULL, kdf_iters = NULL, kdf_parallelism = NULL \
              WHERE id = ?",
         )
         .bind(id.as_str())

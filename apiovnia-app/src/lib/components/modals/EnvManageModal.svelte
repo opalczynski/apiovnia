@@ -108,6 +108,15 @@
     draftValue = "";
   }
 
+  // Save the draft when focus leaves the row entirely — not when moving
+  // between the row's own name/value inputs. Without this, pasting a value
+  // and clicking away (or closing the modal) silently drops the variable.
+  function onDraftFocusOut(e: FocusEvent) {
+    const next = e.relatedTarget as Node | null;
+    if (next && (e.currentTarget as HTMLElement).contains(next)) return;
+    void commitDraft();
+  }
+
   // Per-row inline edit state — keyed by variable name.
   let editing = $state<{ name: string; value: string } | null>(null);
 
@@ -133,8 +142,16 @@
     if (ok) await app.deleteEnvVariable(focused, v.name);
   }
 
+  // Flush a pending draft before closing — Esc / backdrop / Done can fire
+  // before the row's focusout does, so commit here too (idempotent: a no-op
+  // once the draft is already saved or empty).
+  async function closeModal() {
+    await commitDraft();
+    onClose();
+  }
+
   function onBackdropClick(e: MouseEvent) {
-    if (e.target === dialogEl) onClose();
+    if (e.target === dialogEl) void closeModal();
   }
 </script>
 
@@ -143,7 +160,7 @@
   class="modal"
   oncancel={(e) => {
     e.preventDefault();
-    onClose();
+    void closeModal();
   }}
   onclick={onBackdropClick}
 >
@@ -155,7 +172,7 @@
         <code class="mono">{`{{name}}`}</code>. Lock an env with a master password
         in Phase 6 to encrypt its secrets at rest.
       </div>
-      <button class="ap-btn icon sm ghost close-x" title="Close (Esc)" onclick={onClose}>
+      <button class="ap-btn icon sm ghost close-x" title="Close (Esc)" onclick={() => void closeModal()}>
         <Icon d={IC.x} />
       </button>
     </header>
@@ -326,7 +343,7 @@
             {/each}
 
             <!-- Draft row -->
-            <div class="vars-row draft">
+            <div class="vars-row draft" onfocusout={onDraftFocusOut}>
               <input
                 class="cell-k mono input"
                 type="text"
@@ -364,7 +381,7 @@
     <footer class="foot">
       <span class="hint">Variables persist immediately to local SQLite.</span>
       <span class="grow"></span>
-      <button class="ap-btn" onclick={onClose}>Done <span class="ap-kbd">esc</span></button>
+      <button class="ap-btn" onclick={() => void closeModal()}>Done <span class="ap-kbd">esc</span></button>
     </footer>
   </div>
 </dialog>

@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   Collection,
   CollectionId,
+  DownloadResult,
   Environment,
   EnvironmentId,
   EnvOverride,
@@ -144,6 +145,20 @@ export const executeRequest = (
   envId: EnvironmentId | null = null,
 ): Promise<ExecutionResult> =>
   invoke("execute_request", { requestId, envId });
+
+/**
+ * Run the request and stream the response straight to `destPath` on disk —
+ * the body never lands in app memory, so the size is bounded by disk, not
+ * RAM. Returns metadata only (no body). Writes no history row.
+ *
+ * Throws `ENV_LOCKED:{envId}` if the active env is locked.
+ */
+export const downloadRequest = (
+  requestId: RequestId,
+  envId: EnvironmentId | null,
+  destPath: string,
+): Promise<DownloadResult> =>
+  invoke("download_request", { requestId, envId, destPath });
 
 /** Last successful response from history for this request, or null. */
 export const getLastResponse = (

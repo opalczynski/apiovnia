@@ -861,6 +861,53 @@ async function executeActive(): Promise<void> {
   }
 }
 
+/**
+ * Run the active request and stream the response straight to a file the user
+ * picks — the body never lands in app memory, so an arbitrarily large download
+ * is fine. Distinct from `executeActive`: it doesn't touch `currentResponse`
+ * or the history trail, it just writes bytes to disk.
+ */
+async function downloadActive(): Promise<void> {
+  if (!state.activeRequestId || state.executing) return;
+  await flushSave();
+  const dest = await save({ title: "Save response to file" });
+  if (!dest) return; // cancelled
+  await runDownload(dest);
+}
+
+async function runDownload(dest: string): Promise<void> {
+  if (!state.activeRequestId) return;
+  state.executing = true;
+  try {
+    const res = await ipc.downloadRequest(
+      state.activeRequestId,
+      state.activeEnvId,
+      dest,
+    );
+    const name = dest.split(/[\\/]/).pop() ?? dest;
+    showToast(`Saved ${humanBytes(res.bytesWritten)} to ${name}`);
+  } catch (e) {
+    const lockedEnv = envIdFromLockedError(e);
+    if (lockedEnv) {
+      // Reuse the already-chosen path on retry so the user doesn't re-pick.
+      state.unlockPrompt = { envId: lockedEnv, retry: () => runDownload(dest) };
+    } else {
+      showToast(
+        `Download failed: ${e instanceof Error ? e.message : String(e)}`,
+        "err",
+      );
+    }
+  } finally {
+    state.executing = false;
+  }
+}
+
+function humanBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 // ---------------------------------------------------------------------------
 // Environments
 // ---------------------------------------------------------------------------
@@ -1366,6 +1413,7 @@ export const app = {
   updateActiveRequest,
   flushSave,
   executeActive,
+  downloadActive,
   // Envs
   selectEnv,
   createEnv,

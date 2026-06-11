@@ -25,6 +25,9 @@ pub enum ExecutionError {
 
     #[error("response too large to handle")]
     ResponseTooLarge,
+
+    #[error("file error: {0}")]
+    Io(String),
 }
 
 impl Serialize for ExecutionError {
