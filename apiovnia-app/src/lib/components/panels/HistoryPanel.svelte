@@ -20,6 +20,7 @@
     formatDuration,
     statusKind,
   } from "$lib/components/response/format";
+  import { debounced } from "$lib/utils/debounce.svelte";
   import type { HistoryRow, HttpMethod } from "$lib/types/domain";
 
   type Props = { onClose: () => void };
@@ -28,7 +29,10 @@
   // Local filter (text match over request name / url / method / project /
   // collection — quick triage when 200 rows is a lot).
   let filterText = $state("");
-  const q = $derived(filterText.trim().toLowerCase());
+  // Input bound to `filterText` (instant); the row filter runs off the
+  // debounced copy so typing doesn't re-scan every row on each keystroke.
+  const filterDebounced = debounced(() => filterText, 180);
+  const q = $derived(filterDebounced.value.trim().toLowerCase());
   const filtered = $derived.by(() => {
     const rows = app.historyEntries;
     if (!q) return rows;

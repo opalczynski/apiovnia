@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use apiovnia_core::{
     ids::{EnvironmentId, RequestId},
     model::EnvOverride,
-    resolve_request, SnippetFormat,
+    resolve_request_owned, SnippetFormat,
 };
 use apiovnia_http::{
     DownloadResult, ExecutionError, ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest,
@@ -55,7 +55,7 @@ pub async fn execute_request(
 
     let (override_opt, vars, encrypted) =
         load_env_context(&state, &request_id, env_id.as_ref()).await?;
-    let resolved = resolve_request(&base, override_opt.as_ref(), &vars);
+    let resolved = resolve_request_owned(base, override_opt.as_ref(), &vars);
     let outcome = state.executor.execute(&resolved).await;
 
     // Persist history regardless of success/failure so the user always has
@@ -78,10 +78,14 @@ pub async fn execute_request(
             } else {
                 let headers_json = serde_json::to_string(&result.headers).ok();
                 let sent_json = serde_json::to_string(&result.sent).ok();
-                let body = if result.body.len() > 64 * 1024 {
-                    // 64 KiB cap in history to keep the DB lean — the in-memory
-                    // viewer always sees the full body during the session.
-                    Some(format!("{}…", &result.body[..64 * 1024]))
+                let cap = state.limits.history_body_bytes;
+                let body = if result.body.len() > cap {
+                    // Cap the body we persist to keep the at-rest DB lean — the
+                    // in-memory viewer always sees the full body during the
+                    // session. Truncate on a UTF-8 boundary so the stored
+                    // string stays valid.
+                    let cut = floor_char_boundary(&result.body, cap);
+                    Some(format!("{}…", &result.body[..cut]))
                 } else {
                     Some(result.body.clone())
                 };
@@ -362,7 +366,7 @@ pub async fn build_request_snippet(
     let pool = state.db.pool();
     let base = RequestRepo::get(pool, &request_id).await?;
     let (over, vars, _encrypted) = load_env_context(&state, &request_id, env_id.as_ref()).await?;
-    let resolved = resolve_request(&base, over.as_ref(), &vars);
+    let resolved = resolve_request_owned(base, over.as_ref(), &vars);
     Ok(format.render(&resolved))
 }
 
@@ -382,7 +386,7 @@ pub async fn download_request(
     let pool = state.db.pool();
     let base = RequestRepo::get(pool, &request_id).await?;
     let (over, vars, _encrypted) = load_env_context(&state, &request_id, env_id.as_ref()).await?;
-    let resolved = resolve_request(&base, over.as_ref(), &vars);
+    let resolved = resolve_request_owned(base, over.as_ref(), &vars);
     let result = state
         .executor
         .execute_to_file(&resolved, std::path::Path::new(&dest_path))
@@ -436,6 +440,19 @@ async fn load_env_context(
         }
         Ok((over, map, false))
     }
+}
+
+/// Largest char boundary `<= idx` so a body truncation never splits a
+/// multi-byte char (slicing a `str` off-boundary panics).
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 const fn body_kind_str(k: ResponseBodyKind) -> &'static str {

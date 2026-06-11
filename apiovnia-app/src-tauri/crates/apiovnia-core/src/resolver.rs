@@ -21,14 +21,30 @@ use crate::model::{EnvOverride, Request};
 pub type ResolvedRequest = Request;
 
 /// Resolve `base` against `override` and `vars`. Returns a brand-new owned
-/// [`Request`] suitable for the executor.
+/// [`Request`] suitable for the executor. Clones `base` — prefer
+/// [`resolve_request_owned`] on the hot path when the caller already owns the
+/// `Request` and won't reuse it (saves one full-struct clone, body included).
 #[must_use]
 pub fn resolve_request<S: BuildHasher>(
     base: &Request,
     over: Option<&EnvOverride>,
     vars: &HashMap<String, String, S>,
 ) -> ResolvedRequest {
-    let mut out = base.clone();
+    resolve_request_owned(base.clone(), over, vars)
+}
+
+/// Same as [`resolve_request`] but consumes `base` in place instead of
+/// cloning it — the override fold and interpolation mutate the moved value
+/// directly. The IPC command path (`execute_request` / `download_request` /
+/// `build_request_snippet`) loads `base` from storage and drops it right
+/// after, so it hands ownership straight through and avoids the clone.
+#[must_use]
+pub fn resolve_request_owned<S: BuildHasher>(
+    base: Request,
+    over: Option<&EnvOverride>,
+    vars: &HashMap<String, String, S>,
+) -> ResolvedRequest {
+    let mut out = base;
 
     if let Some(o) = over {
         if let Some(m) = o.method {
@@ -97,6 +113,16 @@ mod tests {
 
     fn empty_vars() -> HashMap<String, String> {
         HashMap::new()
+    }
+
+    #[test]
+    fn owned_matches_borrowed() {
+        // resolve_request (clones) and resolve_request_owned (consumes) must
+        // produce byte-identical output — the only difference is the clone.
+        let b = base();
+        let borrowed = resolve_request(&b, None, &dev_vars());
+        let owned = resolve_request_owned(b, None, &dev_vars());
+        assert_eq!(borrowed, owned);
     }
 
     fn dev_vars() -> HashMap<String, String> {

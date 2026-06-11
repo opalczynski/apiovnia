@@ -4,17 +4,12 @@
 use std::time::{Duration, Instant};
 
 use apiovnia_core::model::{AuthConfig, BodyType, HttpMethod, KeyValue, Request};
+use apiovnia_core::Limits;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 
 use crate::error::{ExecutionError, Result};
 use crate::result::{ExecutionResult, HeaderEntry, ResponseBodyKind, SentRequest};
-use crate::BODY_LIMIT_BYTES;
-
-/// Cap on how much of the outgoing body we echo back to the frontend in the
-/// `SentRequest.body_preview`. Plenty for debugging; we don't want to ship
-/// a multi-megabyte upload twice across the IPC boundary.
-const SENT_BODY_PREVIEW_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExecutorConfig {
@@ -23,6 +18,8 @@ pub struct ExecutorConfig {
     pub max_redirects: usize,
     /// User-Agent header value sent on every request.
     pub user_agent: String,
+    /// Response-body / preview size caps (sourced from `apiovnia_core::Limits`).
+    pub limits: Limits,
 }
 
 impl Default for ExecutorConfig {
@@ -31,6 +28,20 @@ impl Default for ExecutorConfig {
             request_timeout: Duration::from_secs(30),
             max_redirects: 10,
             user_agent: format!("Apiovnia/{}", env!("CARGO_PKG_VERSION")),
+            limits: Limits::DEFAULT,
+        }
+    }
+}
+
+impl ExecutorConfig {
+    /// Default transport config (timeout / redirects / UA) but with body caps
+    /// taken from `limits`. The Tauri bin builds the executor this way so the
+    /// app's single `Limits` value drives both the executor and the import path.
+    #[must_use]
+    pub fn from_limits(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
         }
     }
 }
@@ -39,6 +50,12 @@ impl Default for ExecutorConfig {
 pub struct Executor {
     client: reqwest::Client,
     max_redirects: usize,
+    /// Cap on response body buffered into RAM by `execute`.
+    response_body_bytes: usize,
+    /// Cap on the outgoing-body preview in the `SentRequest` snapshot.
+    sent_body_preview_bytes: usize,
+    /// Cap on the synthesized multipart-snapshot preview.
+    multipart_preview_bytes: usize,
 }
 
 impl Executor {
@@ -57,6 +74,9 @@ impl Executor {
         Ok(Self {
             client,
             max_redirects: cfg.max_redirects,
+            response_body_bytes: cfg.limits.response_body_bytes,
+            sent_body_preview_bytes: cfg.limits.sent_body_preview_bytes,
+            multipart_preview_bytes: cfg.limits.multipart_preview_bytes,
         })
     }
 
@@ -109,10 +129,16 @@ impl Executor {
         builder = apply_body(builder, req).await?;
 
         let sent = if req.body_type == BodyType::Multipart {
-            synthesize_multipart_snapshot(pre_body_probe.as_ref(), req, &method, &url)
+            synthesize_multipart_snapshot(
+                pre_body_probe.as_ref(),
+                req,
+                &method,
+                &url,
+                self.multipart_preview_bytes,
+            )
         } else {
             match builder.try_clone().and_then(|b| b.build().ok()) {
-                Some(probe) => snapshot_sent(&probe),
+                Some(probe) => snapshot_sent(&probe, self.sent_body_preview_bytes),
                 None => SentRequest {
                     method: method.to_string(),
                     url: url.to_string(),
@@ -144,7 +170,7 @@ impl Executor {
         // true on-wire size is unknowable without downloading it, which is
         // exactly what we're refusing to do). Use `execute_to_file` to keep
         // the whole thing.
-        let (body_bytes, truncated) = read_body_capped(resp, BODY_LIMIT_BYTES).await?;
+        let (body_bytes, truncated) = read_body_capped(resp, self.response_body_bytes).await?;
         let total_size = body_bytes.len() as u64;
         let (body_kind, body) = classify_body(&body_bytes, content_type.as_deref());
 
@@ -357,6 +383,19 @@ async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<(Ve
     Ok((buf, truncated))
 }
 
+/// Largest char boundary `<= idx` in `s` — so a preview truncation never
+/// splits a multi-byte char. (`str::floor_char_boundary` is still unstable.)
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    let mut i = idx;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Only `http`/`https` are dispatched. Any other scheme (`file:`, `ftp:`,
 /// `data:`, `gopher:`, …) is refused — used for both the initial URL and every
 /// redirect hop so a scheme swap can't reach a non-HTTP transport.
@@ -384,7 +423,7 @@ fn classify_body(body_bytes: &[u8], content_type: Option<&str>) -> (ResponseBody
     }
 }
 
-fn snapshot_sent(req: &reqwest::Request) -> SentRequest {
+fn snapshot_sent(req: &reqwest::Request, preview_cap: usize) -> SentRequest {
     let headers = req
         .headers()
         .iter()
@@ -397,8 +436,8 @@ fn snapshot_sent(req: &reqwest::Request) -> SentRequest {
     let (body_preview, body_size_bytes) = match req.body().and_then(reqwest::Body::as_bytes) {
         Some(bytes) => {
             let size = bytes.len() as u64;
-            let slice = if bytes.len() > SENT_BODY_PREVIEW_BYTES {
-                &bytes[..SENT_BODY_PREVIEW_BYTES]
+            let slice = if bytes.len() > preview_cap {
+                &bytes[..preview_cap]
             } else {
                 bytes
             };
@@ -477,6 +516,14 @@ fn apply_auth(
     })
 }
 
+/// Attach the request body to `builder`.
+///
+/// The JSON/Raw arms `clone()` `body_content`: `RequestBuilder::body` needs an
+/// owned `String`, and `req` is borrowed because `send_following_redirects`
+/// re-runs `apply_body` per redirect hop (a 307/308 replays the body), so we
+/// can't move it out. The larger, avoidable clone — the whole `Request` — was
+/// removed on the IPC path via `resolve_request_owned`; this per-hop body
+/// clone is load-bearing and stays.
 async fn apply_body(
     builder: reqwest::RequestBuilder,
     req: &Request,
@@ -660,13 +707,14 @@ fn synthesize_multipart_snapshot(
     req: &Request,
     method: &reqwest::Method,
     url: &Url,
+    preview_cap: usize,
 ) -> SentRequest {
     const BOUNDARY: &str = "----apiovnia-snapshot-boundary";
 
     // Base shape — method/url/headers come from the auth-applied probe so
     // Bearer/Basic/ApiKey-header live in the snapshot too.
     let mut snap = match pre_probe {
-        Some(p) => snapshot_sent(p),
+        Some(p) => snapshot_sent(p, preview_cap),
         None => SentRequest {
             method: method.to_string(),
             url: url.to_string(),
@@ -737,6 +785,14 @@ fn synthesize_multipart_snapshot(
         name: "content-type".into(),
         value: format!("multipart/form-data; boundary={BOUNDARY}"),
     });
+    // Cap the preview the same way every other body kind is capped — the
+    // hand-assembled multipart string is the one path that otherwise crossed
+    // IPC uncapped. `body_size_bytes` keeps the true assembled size; only the
+    // preview text is bounded (truncated on a UTF-8 boundary).
+    if body.len() > preview_cap {
+        let cut = floor_char_boundary(&body, preview_cap);
+        body.truncate(cut);
+    }
     snap.body_preview = body;
     snap.body_size_bytes = size;
     snap

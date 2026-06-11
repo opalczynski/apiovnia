@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use apiovnia_core::ids::EnvironmentId;
+use apiovnia_core::Limits;
 use apiovnia_crypto::EnvKey;
 use apiovnia_http::Executor;
 use apiovnia_storage::Db;
@@ -24,15 +25,22 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub executor: Arc<Executor>,
     pub session_keys: Arc<SessionKeyStore>,
+    /// App-wide size/count caps. Currently always `Limits::DEFAULT`; the
+    /// Settings panel (Phase 12) will let the user override these. Enforcement
+    /// sites (import file/op caps, history-body truncation) already read from
+    /// here so wiring settings in is a value swap, not a code change. The
+    /// executor's own caps are baked at construction from the same `Limits`.
+    pub limits: Limits,
 }
 
 impl AppState {
     #[must_use]
-    pub fn new(db: Db, executor: Executor) -> Self {
+    pub fn new(db: Db, executor: Executor, limits: Limits) -> Self {
         Self {
             db: Arc::new(db),
             executor: Arc::new(executor),
             session_keys: Arc::new(SessionKeyStore::default()),
+            limits,
         }
     }
 }

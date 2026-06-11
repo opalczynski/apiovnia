@@ -13,6 +13,7 @@
 <script lang="ts">
   import Icon from "$lib/components/Icon.svelte";
   import { IC } from "$lib/components/icons";
+  import { debounced } from "$lib/utils/debounce.svelte";
   import { onMount } from "svelte";
 
   type Props = {
@@ -195,6 +196,10 @@
   let collapsedVersion = $state(0);
 
   let searchQuery = $state("");
+  // The input stays bound to `searchQuery` (instant feedback); the per-line
+  // match scan + highlight run off this debounced copy so typing in a large
+  // response doesn't re-scan every line on every keystroke.
+  const searchDebounced = debounced(() => searchQuery, 180);
   let activeMatch = $state(0);
   let searchInput: HTMLInputElement | undefined = $state();
   let container: HTMLDivElement | undefined = $state();
@@ -214,7 +219,7 @@
 
   /** Indices into `lines` where the search query matches (case-insensitive). */
   const matchIndices = $derived.by(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchDebounced.value.trim().toLowerCase();
     if (!q) return [] as number[];
     const out: number[] = [];
     for (let i = 0; i < lines.length; i++) {
@@ -434,7 +439,7 @@
                   title="Expand"
                 >…{part.v}</button>
               {:else}
-                {@const segments = highlight(part.v, searchQuery.trim().toLowerCase())}
+                {@const segments = highlight(part.v, searchDebounced.value.trim().toLowerCase())}
                 <span class={partClass(part.t)}>
                   {#each segments as seg, si (si)}
                     {#if seg.isMatch}<mark>{seg.text}</mark>{:else}{seg.text}{/if}
